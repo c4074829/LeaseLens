@@ -5,6 +5,8 @@ ATTEMPTS=deque()
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
 import fitz
+from importer import fetch, parse
+IMPORT_SLOTS=threading.BoundedSemaphore(2)
 ROOT=Path(__file__).parent
 FIELDS=['Weekly rent','Contract duration','Total rent','Deposit','Bills','Payment schedule','Early departure','Guarantor','Additional charges','Access']
 def extract(data):
@@ -45,10 +47,16 @@ class Handler(BaseHTTPRequestHandler):
   self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.end_headers();self.wfile.write((ROOT/'index.html').read_bytes())
  def do_POST(self):
   try:
-   if self.path!='/analyze': raise ValueError('Unknown endpoint.')
+   if self.path not in ('/analyze','/import'): raise ValueError('Unknown endpoint.')
    n=int(self.headers.get('Content-Length','0'))
    if n>15_000_000: raise ValueError('File too large.')
-   data=json.loads(self.rfile.read(n)); pages=extract(data)
+   data=json.loads(self.rfile.read(n))
+   if self.path=='/import':
+    if not IMPORT_SLOTS.acquire(blocking=False): raise ValueError('Importer busy. Try again shortly.')
+    try: result={'text':parse(*fetch(data.get('url','')))};status=200
+    finally: IMPORT_SLOTS.release()
+    self.send_response(status);self.send_header('Content-Type','application/json');self.end_headers();self.wfile.write(json.dumps(result).encode());return
+   pages=extract(data)
    with LOCK:
     now=time.time()
     while ATTEMPTS and ATTEMPTS[0]<now-3600: ATTEMPTS.popleft()
