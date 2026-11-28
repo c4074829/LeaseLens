@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: leaselens
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py
+    healthCheckPath: /health
+    envVars:
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: MAX_ANALYSES_PER_HOUR
+        value: '20'
