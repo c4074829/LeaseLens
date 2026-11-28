@@ -183,6 +183,109 @@ def explicit_partial_finding(topic,passages):
     return dict(topic=topic,value='Tenancy length selected during booking',category='unclear',explanation='The booking process lets you select the tenancy length. Check the personalised agreement for exact dates.',question='What are my exact start and end dates?',evidence=[p],**p)
  return None
 
+def recover_terms(topic, passages, current=None):
+ """Conservative clause-pattern recovery; not a semantic/legal verifier.
+ Only synthesize a finding when the source contains the specific relationship.
+ Never use a provider name, URL or fixed contractual amount as a trigger.
+ """
+ def normal(p): return ' '.join(p['quote'].split())
+ def pick(pattern, seq=passages):
+  return next((p for p in seq if re.search(pattern,normal(p),re.I)),None)
+ def matched(pattern,p): return re.search(pattern,normal(p),re.I) if p else None
+ def make(value, explanation, evidence, category='important', question=''):
+  ev=list({p['id']:p for p in evidence if p}.values())
+  return dict(topic=topic,value=value,explanation=explanation,category=category,question=question,evidence=ev,**ev[0])
+ def append_evidence(item, extra):
+  item['evidence']=list({p['id']:p for p in item['evidence']+extra if p}.values())
+ def sentences(text): return re.split(r'(?<=[.!?])\s+(?=[A-Z])',text)
+ if topic=='Payment schedule':
+  pattern=r'(\d+(?:\.\d+)?)\s*%\s+above\s+(?:the\s+)?Bank of England[’\']s base rate'
+  p=pick(r'annual percentage rate.{0,100}'+pattern)
+  n=matched(pattern,p)
+  overdue=matched(r'(\d+)\s+days?\s+or more',p)
+  if p and n and overdue and matched(r'for each day.{0,60}outstanding',p):
+   rate=f'{n.group(1)}% above the Bank of England base rate annually'
+   detail=f'If payment is overdue for {overdue.group(1)} days or more, interest accrues for each outstanding day at an annual rate of {n.group(1)}% above the Bank of England base rate.'
+   # Preserve explicitly stated dates from the same document, rather than a potentially contradictory AI sentence.
+   one=pick(r'pay in one instalment.{0,50}\d{1,2}\s+\w+\s+\d{4}')
+   term=pick(r'pay termly.{0,150}\d{1,2}\s+\w+\s+\d{4}')
+   final=pick(r'\d+\s+week contract.{0,100}final payment is due')
+   after=pick(r'contract begins after.{0,60}payment is due by the contract start date')
+   date_info=[]
+   for q in (one,term,final,after):
+    if q: date_info.append(normal(q))
+   if date_info: return make('Late payment: '+rate, ' '.join(date_info+[detail]),[one,term,final,after,p], 'concern','Can I arrange alternative payment dates before they are due?')
+   if current:
+    kept=[s for s in sentences(current['explanation']) if not re.search(r'interest|base rate|late payment charges',s,re.I)]
+    return make('Late payment: '+rate,' '.join(kept+[detail]),current['evidence']+[p],'concern',current.get('question',''))
+   return make('Late payment: '+rate,detail,[p],'concern','What are the payment deadlines?')
+ if topic=='Access':
+  p=pick(r'without notice.{0,180}(?:inspection|condition and cleanliness).{0,160}(?:approximately|about) every')
+  m=matched(r'(?:approximately|about) every (\w+(?:\s*\(\d+\))?)\s+(days?|weeks?|months?)',p)
+  if p and m:
+   interval=m.group(1)+' '+m.group(2)
+   interval=re.sub(r'\s*\(\d+\)','',interval)
+   cleaning=pick(r'without notice for the purposes of cleaning')
+   immediate=pick(r'grant immediate access.{0,400}lawful and reasonable purpose')
+   desc=f'Routine room inspections occur approximately every {interval} without notice.'
+   if cleaning: desc+=' Cleaning access is permitted at reasonable times without notice.'
+   if immediate: desc+=' Authorised personnel may enter immediately for lawful and reasonable purposes.'
+   return make(f'Room inspections about every {interval}, without notice',desc,[p,cleaning,immediate],'concern','Are there any additional safeguards for room entry?')
+ if topic=='Early departure':
+  alt=alternative_fee_finding(passages)
+  if alt: return alt
+  p=pick(r'leave the accommodation before the end.{0,500}liable to pay all of the accommodation fee.{0,350}replacement occupier')
+  if p and matched(r'unless we agree otherwise',p) and matched(r'not already in university owned accommodation',p) and matched(r'acting reasonably',p):
+   return make('Moving out early can leave you liable for the full fee','You may still owe the full accommodation fee unless the university agrees otherwise or you or the university find a suitable replacement not already in university-owned accommodation. The university decides suitability, acting reasonably.',[p],'concern','How can I obtain a formal release or replacement approval?')
+  # Recognize explicit confirmation-date alternatives, not general notice periods.
+  first=pick(r'on or before the \d+(?:st|nd|rd|th)?\s+\w+.{0,350}within a period of.{0,60}calendar days.{0,80}booking confirmation')
+  second=pick(r'after \d+(?:st|nd|rd|th)?\s+\w+.{0,350}within a period of.{0,60}hours.{0,80}booking confirmation')
+  a=matched(r'on or before the (\d+(?:st|nd|rd|th)?\s+\w+)',first)
+  b=matched(r'after (\d+(?:st|nd|rd|th)?\s+\w+)',second)
+  x=matched(r'\((\d+)\) calendar days',first); y=matched(r'\((\d+)\) hours',second)
+  if a and b and x and y and a.group(1).lower()==b.group(1).lower() and matched(r'in writing',first) and matched(r'in writing',second):
+   intro=pick(r'cancel your booking.{0,150}without charge.{0,150}booking confirmation')
+   other=pick(r'only cancel your booking in accordance with the terms of the accommodation agreement')
+   nohelp=pick(r'no guarantee or warranty of any assistance in advertising')
+   exception=pick(r'rights set out in clause 6\.3 are not available')
+   # Keep reference to conditional exceptions without extrapolating their contents.
+   desc=f'Subject to applicable exceptions, written cancellation without charge: within {x.group(1)} calendar days of confirmation received on/before {a.group(1)} in the occupation start year; within {y.group(1)} hours if received later.'
+   if other: desc+=' Other cancellation may depend on eligibility exceptions and the separate agreement.'
+   trigger=pick(r'notify us in writing within 48 hours of when you first become aware of the reason for the cancellation')
+   if trigger and exception: desc+=' For the other cancellation rights, notify the provider in writing within 48 hours of learning the reason.'
+   if nohelp: desc+=' Replacement advertising assistance is not guaranteed.'
+   if intro: return make(f'Conditional free cancellation: {x.group(1)} days or {y.group(1)} hours from confirmation',desc,[intro,first,second,exception,trigger,other,nohelp],'concern','What eligibility exceptions and later cancellation terms apply to my booking?')
+ if topic=='Deposit':
+  p=pick(r'cancel this agreement within \d+ days? of accepting it.{0,250}deposit will be refunded in full')
+  n=matched(r'within (\d+) days? of accepting it',p)
+  if n and matched(r'provided you have not gone into occupation',p) and matched(r'does not apply.{0,100}presence of the accommodation manager',p):
+   pay=pick(r'make the deposit payment.{0,100}at the time you accept')
+   refund=pick(r'refund your deposit within a reasonable period after the end.{0,150}less any deductions')
+   desc=f'Full refund if cancelled within {n.group(1)} days of acceptance, before moving in, unless accepted in the accommodation manager’s presence.'
+   if refund: desc+=' After the agreement ends, refund is within a reasonable period, less permitted deductions under the contract.'
+   return make(f'Deposit: {n.group(1)}-day conditional cancellation refund',desc,[pay,p,refund],'important','What is the deposit amount and expected refund date?')
+ if topic=='Contract duration' and not current:
+  p=pick(r'period of residence granted by this agreement starting and ending on the dates stated in the agreement summary')
+  q=pick(r'period of occupancy as is defined in the particulars of offer')
+  if p: return make('Dates in Agreement Summary','The agreement defines the residence period by the dates in the Agreement Summary. Check that document for the actual dates.',[p],'unclear','What are the exact start and end dates?')
+  if q: return make('Dates in Particulars of Offer','The licence covers the occupancy period defined in the Particulars of Offer. Check the personalised offer for the actual dates.',[q],'unclear','What are the exact start and end dates?')
+ if topic=='Additional charges':
+  p=pick(r'change your payment option.{0,350}subject to an admin fee of £\s*\d+')
+  n=matched(r'admin fee of (£\s*\d+(?:\.\d+)?)',p)
+  if n and matched(r'before the commencement of the occupation period',p) and matched(r'cancel[ll]?ation period.{0,100}expired',p) and matched(r'sole discretion',p):
+   detail=f'Changing payment options before occupancy starts but after the cancellation period expires is discretionary and costs {n.group(1)}.'
+   vat=pick(r'charges quoted on the site are inclusive of VAT.{0,180}except.{0,180}termination')
+   if vat: detail+=' Termination fees are excluded from the general VAT-inclusive statement.'
+   if current:
+    # Keep other charges, but not an incorrect or contradictory VAT/admin statement.
+    kept=[s for s in sentences(current['explanation']) if not re.search(r'VAT|admin(?:istration)? fee|no further specifics|payment option',s,re.I)]
+    return make(f'{n.group(1)} admin fee for certain payment-plan changes',' '.join([detail]+kept),[p,vat]+current['evidence'],'important','What other charges apply under the full accommodation agreement?')
+   return make(f'{n.group(1)} admin fee for certain payment-plan changes',detail,[p,vat],'important','What other charges apply under the full accommodation agreement?')
+ if topic=='Total rent' and not current:
+  p=pick(r'full schedule will be available to view prior to accepting your agreement')
+  if p: return make('Check personalised payment schedule','The full schedule is available before accepting the agreement. The total amount is not established by this passage.',[p],'unclear','What is my full contractual rent amount?')
+ return current
+
 def verify(result,passages,topics=None):
  topics=topics or FIELDS
  clean=[]; failed=set(); lookup={p['id']:p for p in passages}; seen=set()
@@ -209,6 +312,10 @@ Financial interpretation: distinguish baseline liability before termination from
 
 RULES += """
 CRITICAL: Preserve the EXACT event triggering a date (signing vs moving in vs receiving confirmation), inclusive/exclusive dates, every material exception and whether an outcome is guaranteed, discretionary, or merely attempted. For cancellation, prioritise deadlines, eligibility and remaining financial liability over generalities. A clause excluding an item from a general VAT statement does not say whether VAT applies to that item. Never change a conditional exception to a categorical assertion. For a missing personalised amount or duration, state where it can be found and do not imply a payment plan changes total price. Booking payments credited to rent belong in Deposit even if not described as deposits; do not invent refund conditions. For a cited external policy, explain the dependency without guessing its contents. Use 'potential concern' for ongoing rent liability, restricted cancellation, non-refundable payments, joint liability or routine entry without notice; a concern is not a legal conclusion. Prefer one concise headline and one non-repetitive explanation of up to 40 words, but never omit a material condition just to meet a length target. Cite only passages directly supporting the claims; include continuation passages when a sentence crosses a boundary. Do not use generic introductions as evidence of missing facts."""
+
+RULES += """
+Before returning, silently compare each headline and explanation against its evidence: both must agree about notice, exceptions, deadlines and fee calculations. Never call an annual percentage rate daily interest; state annual rate and daily accrual separately. If a document refers to personalised details, report that reference rather than inventing the amount or declaring it absent. Prefer explicit obligations and concrete deadlines to vague wording; include all material alternatives and their conditions. Do not claim a fee applies to all cases based on one specific eligibility clause. Keep separate documents and pre-arrival cancellation distinct from departure after moving in. If a relevant clause exists, return a narrow supported finding instead of skipping it. Avoid unrelated headings or unsupported claims in evidence. Use short, informative headlines and avoid repeating the same advance payment in unrelated topics.
+"""
 
 def ask_ai(key, topics, passages, draft=None):
  review=draft is not None
@@ -237,18 +344,14 @@ def analyze(pages,paginated=False,emit=None):
   # One compact full-document extraction per batch. No mandatory second AI pass.
   draft=ask_ai(key,topics,passages)
   checked=verify(draft,passages,topics)
-  if 'Early departure' in topics:
-   alt=alternative_fee_finding(passages)
-   if alt:
-    # Retain the explicit formula when the draft is missing or contradicts it.
-    # Always label the formula conditional; source evidence stays available.
-    checked['findings']=[f for f in checked['findings'] if f['topic']!='Early departure']+[alt]
-    checked['unverified']=[t for t in checked['unverified'] if t!='Early departure']
+  # Recover explicit clauses from the whole source, even when model citations fail.
   for topic in topics:
-   if not any(f['topic']==topic for f in checked['findings']):
-    fallback=explicit_partial_finding(topic,passages)
-    if fallback:
-     checked['findings'].append(fallback);checked['unverified']=[t for t in checked['unverified'] if t!=topic]
+   current=next((f for f in checked['findings'] if f['topic']==topic),None)
+   improved=recover_terms(topic,passages,current)
+   if not improved: improved=explicit_partial_finding(topic,passages)
+   if improved:
+    checked['findings']=[f for f in checked['findings'] if f['topic']!=topic]+[improved]
+    checked['unverified']=[t for t in checked['unverified'] if t!=topic]
   with state_lock:
    for item in checked['findings']: found[item['topic']]=item
    failed.update(checked['unverified'])
@@ -264,9 +367,9 @@ def analyze(pages,paginated=False,emit=None):
     errors.append(e)
     with state_lock:
      failed.update(jobs[job])
-     if 'Early departure' in jobs[job]:
-      alt=alternative_fee_finding(passages)
-      if alt: found['Early departure']=alt;failed.discard('Early departure')
+     for topic in jobs[job]:
+      recovered=recover_terms(topic,passages) or explicit_partial_finding(topic,passages)
+      if recovered: found[topic]=recovered;failed.discard(topic)
    if emit: emit(snapshot(True))
  if not found and errors: raise ValueError(str(errors[0]))
  return snapshot()
