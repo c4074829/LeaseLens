@@ -1,6 +1,6 @@
 import os,json,re,base64,urllib.request,urllib.error,threading,time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 AI_SLOTS=threading.BoundedSemaphore(4)
 LOCK=threading.Lock()
 ATTEMPTS=deque()
@@ -102,38 +102,49 @@ def ask_ai(key, groups):
  if result['choices'][0].get('finish_reason')=='length': raise ValueError('AI output was incomplete. Try a shorter contract.')
  return json.loads(result['choices'][0]['message']['content'])
 
-def analyze(pages,paginated=False):
+def analyze(pages,paginated=False,emit=None):
  passages=index_passages(pages,paginated)
  key=os.getenv('OPENAI_API_KEY')
  if not key: raise ValueError('Set OPENAI_API_KEY on the server to analyse a real contract. Sample mode is available.')
- found={}; failed=set()
+ found={}; failed=set(); state_lock=threading.RLock()
  def run(topics,limit):
   topics=[t for t in topics if t!='Guarantor' or any(financial_guarantee(p['quote']) for p in passages)]
   if not topics: return
   groups={t:[{'id':p['id'],'text':p['quote']} for p in candidates(passages,t,limit)] for t in topics}
   result=ask_ai(key,groups)
-  for t in topics:
-   subset={'findings':[f for f in result.get('findings',[]) if isinstance(f,dict) and f.get('topic')==t]}
-   allowed={p['id'] for p in groups[t]}
-   checked=verify(subset,[p for p in passages if p['id'] in allowed])
-   if checked['findings']:
-    item=checked['findings'][0]
-    if t=='Guarantor' and not any(financial_guarantee(e['quote']) for e in item['evidence']):
-     failed.add(t);continue
-    if t=='Early departure' and any(departure_liability(p['quote']) for p in passages) and not any(departure_liability(e['quote']) for e in item['evidence']):
-     failed.add(t);continue
-    found[t]=item;failed.discard(t)
-   elif checked['unverified']: failed.add(t)
- # Two focused batches; retry missing or invalid topics once with expanded retrieval.
- with ThreadPoolExecutor(max_workers=2) as pool:
-  jobs=[pool.submit(run,topics,8) for topics in (FIELDS[:5],FIELDS[5:])]
-  for job in jobs: job.result()
+  with state_lock:
+   for t in topics:
+    subset={'findings':[f for f in result.get('findings',[]) if isinstance(f,dict) and f.get('topic')==t]}
+    allowed={p['id'] for p in groups[t]}
+    checked=verify(subset,[p for p in passages if p['id'] in allowed])
+    if checked['findings']:
+     item=checked['findings'][0]
+     if t=='Guarantor' and not any(financial_guarantee(e['quote']) for e in item['evidence']):
+      failed.add(t);continue
+     if t=='Early departure' and any(departure_liability(p['quote']) for p in passages) and not any(departure_liability(e['quote']) for e in item['evidence']):
+      failed.add(t);continue
+     found[t]=item;failed.discard(t)
+    elif checked['unverified']: failed.add(t)
+ # Publish completed batches immediately; keep the same evidence checks.
+ def snapshot(partial=False):
+  with state_lock: return {'findings':[found[t] for t in FIELDS if t in found], 'missing':[] if partial else [t for t in FIELDS if t not in found and t not in failed], 'unverified':[] if partial else [t for t in FIELDS if t in failed and t not in found], 'discarded':0 if partial else len(failed-set(found)), 'partial':partial}
+ batches=[['Early departure','Deposit'],['Weekly rent','Total rent','Contract duration'],['Bills','Payment schedule'],['Guarantor','Additional charges','Access']]
+ errors=[]
+ with ThreadPoolExecutor(max_workers=4) as pool:
+  jobs={pool.submit(run,topics,8):topics for topics in batches}
+  for job in as_completed(jobs):
+   try: job.result()
+   except Exception as e:
+    errors.append(e)
+    with state_lock: failed.update(jobs[job])
+   if emit: emit(snapshot(True))
  pending=[t for t in FIELDS if t not in found and (t!='Guarantor' or any(financial_guarantee(p['quote']) for p in passages))]
  if pending:
   try: run(pending,14)
-  except (ValueError,TimeoutError,urllib.error.URLError):
-   failed.update(pending)
- return {'findings':[found[t] for t in FIELDS if t in found], 'missing':[t for t in FIELDS if t not in found and t not in failed], 'unverified':[t for t in FIELDS if t in failed and t not in found], 'discarded':len(failed-set(found))}
+  except (ValueError,TimeoutError,urllib.error.URLError): failed.update(pending)
+ if not found and errors: raise ValueError(str(errors[0]))
+ return snapshot()
+
 class Handler(BaseHTTPRequestHandler):
  def do_GET(self):
   if self.path=='/health':
@@ -142,7 +153,7 @@ class Handler(BaseHTTPRequestHandler):
   self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.end_headers();self.wfile.write((ROOT/'index.html').read_bytes())
  def do_POST(self):
   try:
-   if self.path not in ('/analyze','/import'): raise ValueError('Unknown endpoint.')
+   if self.path not in ('/analyze','/analyze-stream','/import'): raise ValueError('Unknown endpoint.')
    n=int(self.headers.get('Content-Length','0'))
    if n>15_000_000: raise ValueError('File too large.')
    data=json.loads(self.rfile.read(n))
@@ -157,6 +168,19 @@ class Handler(BaseHTTPRequestHandler):
     while ATTEMPTS and ATTEMPTS[0]<now-3600: ATTEMPTS.popleft()
     if len(ATTEMPTS)>=int(os.getenv('MAX_ANALYSES_PER_HOUR','20')): raise ValueError('Live analysis limit reached. Try the sample comparison.')
     ATTEMPTS.append(now)
+   if self.path=='/analyze-stream':
+    self.send_response(200);self.send_header('Content-Type','application/x-ndjson; charset=utf-8');self.send_header('Cache-Control','no-cache, no-transform');self.send_header('X-Accel-Buffering','no');self.end_headers()
+    def send(event):
+     self.wfile.write((json.dumps(event)+'\n').encode());self.wfile.flush()
+    try:
+     send({'type':'start'})
+     result=analyze(pages,bool(data.get('pdf')),lambda report:send({'type':'progress','report':report}))
+     send({'type':'done','report':result})
+    except (BrokenPipeError,ConnectionResetError): pass
+    except Exception as e:
+     try: send({'type':'error','error':str(e) if isinstance(e,ValueError) else 'Analysis failed.'})
+     except OSError: pass
+    return
    result=analyze(pages,bool(data.get('pdf'))); status=200
   except ValueError as e: result={'error':str(e)};status=400
   except Exception: result={'error':'Analysis failed. Try again or use a readable PDF.'};status=500
